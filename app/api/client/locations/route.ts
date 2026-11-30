@@ -204,6 +204,22 @@ export async function DELETE(request: Request) {
   const body = await request.json().catch(() => null) as { id?: string } | null;
   const id = String(body?.id || "");
   if (!id) return NextResponse.json({ error: "A location id is required." }, { status: 400 });
+  const { data: location } = await auth.admin
+    .from("locations")
+    .select("id,is_active")
+    .eq("id", id)
+    .eq("tenant_id", auth.tenantId)
+    .maybeSingle();
+  if (!location) return NextResponse.json({ error: "Location not found." }, { status: 404 });
+  if (!location.is_active) {
+    const { error } = await auth.admin
+      .from("locations")
+      .delete()
+      .eq("id", id)
+      .eq("tenant_id", auth.tenantId);
+    if (error) return NextResponse.json({ error: "Unable to permanently delete location." }, { status: 500 });
+    return NextResponse.json({ ok: true, deleted: true });
+  }
   const { count } = await auth.admin.from("locations").select("id", { count: "exact", head: true }).eq("tenant_id", auth.tenantId).eq("is_active", true);
   if ((count ?? 0) <= 1) return NextResponse.json({ error: "At least one active location must remain." }, { status: 400 });
   const { error } = await auth.admin.from("locations").update({ is_active: false }).eq("id", id).eq("tenant_id", auth.tenantId);

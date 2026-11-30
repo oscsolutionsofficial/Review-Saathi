@@ -217,24 +217,44 @@ async function handleWorkspaceRequest(request: Request) {
     const to = from + pageSize - 1;
     let scansQuery = supabase
       .from("scans")
-      .select("rating,tags,services_used,language,copied,created_at")
+      .select("rating,tags,services_used,language,copied,created_at", { count: "exact" })
       .eq("tenant_id", tenantId)
       .order("created_at", { ascending: false })
       .range(from, to);
     if (locationId) scansQuery = scansQuery.eq("location_id", locationId);
     let feedbackQuery = supabase
       .from("private_feedback")
-      .select("rating,message,contact,created_at")
+      .select("rating,message,contact,created_at", { count: "exact" })
       .eq("tenant_id", tenantId)
       .order("created_at", { ascending: false })
       .range(from, to);
     if (locationId) feedbackQuery = feedbackQuery.eq("location_id", locationId);
-    const [{ data: scans }, { data: feedback }] = await Promise.all([
+    const ratingCountQueries = [1, 2, 3, 4, 5].map((rating) => {
+      let query = supabase
+        .from("scans")
+        .select("id", { count: "exact", head: true })
+        .eq("tenant_id", tenantId)
+        .eq("rating", rating);
+      if (locationId) query = query.eq("location_id", locationId);
+      return query;
+    });
+    let copiedQuery = supabase
+      .from("scans")
+      .select("id", { count: "exact", head: true })
+      .eq("tenant_id", tenantId)
+      .eq("copied", true);
+    if (locationId) copiedQuery = copiedQuery.eq("location_id", locationId);
+    const [scanResult, feedbackResult, ...ratingResults] = await Promise.all([
       scansQuery,
       hasPlanFeature(access, "private_feedback")
         ? feedbackQuery
-        : Promise.resolve({ data: [] }),
+        : Promise.resolve({ data: [], count: 0 }),
+      ...ratingCountQueries,
+      copiedQuery,
     ]);
+    const scans = scanResult.data;
+    const feedback = feedbackResult.data;
+    const copiedResult = ratingResults.pop();
     return NextResponse.json({
       tenant,
       features: access.features,
@@ -242,6 +262,15 @@ async function handleWorkspaceRequest(request: Request) {
       selectedLocation,
       scans: scans ?? [],
       feedback: feedback ?? [],
+      totalScans: scanResult.count ?? 0,
+      feedbackCount: hasPlanFeature(access, "private_feedback")
+        ? feedbackResult.count ?? 0
+        : 0,
+      copiedCount: copiedResult?.count ?? 0,
+      ratingCounts: ratingResults.map((result, index) => ({
+        rating: index + 1,
+        count: result.count ?? 0,
+      })),
       page,
       pageSize,
       hasMoreScans: (scans ?? []).length === pageSize,

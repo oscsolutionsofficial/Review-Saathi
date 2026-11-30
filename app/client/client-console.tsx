@@ -43,7 +43,9 @@ function tabFromPath(path: string): Tab {
 
 async function getTabData(tab: Tab, force = false, locationId = "") {
   const key = cacheKey(tab, locationId);
-  const existing = force ? undefined : cache.get(key);
+  // Location status can change from another tab/session, so never render a
+  // stale cached locations list.
+  const existing = force || tab === "locations" ? undefined : cache.get(key);
   if (existing) return existing;
   const running = pending.get(key);
   if (running) return running;
@@ -541,7 +543,28 @@ function Reviews({ data, locations, selectedLocationId, onLocationChange }: { da
     Boolean(data.hasMoreScans || data.hasMoreFeedback),
   );
   const [loadingMore, setLoadingMore] = useState(false);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
   const ratings = scans.length;
+  const totalRatings = Number(data.totalScans ?? ratings);
+  const totalFeedback = Number(data.feedbackCount ?? feedback.length);
+  const copiedCount = Number(
+    data.copiedCount ?? scans.filter((row: any) => row.copied).length,
+  );
+  const ratingCounts = (data.ratingCounts || []) as Array<{
+    rating: number;
+    count: number;
+  }>;
+  const averageRating = ratingCounts.length
+    ? (
+        ratingCounts.reduce((sum, item) => sum + item.rating * item.count, 0) /
+        Math.max(totalRatings, 1)
+      ).toFixed(1)
+    : ratings
+      ? (
+          scans.reduce((sum: number, row: any) => sum + row.rating, 0) /
+          ratings
+        ).toFixed(1)
+      : "0.0";
   const locationName = data.selectedLocation?.name;
   useEffect(() => {
     setScans(data.scans || []);
@@ -551,13 +574,7 @@ function Reviews({ data, locations, selectedLocationId, onLocationChange }: { da
   }, [data]);
   useEffect(() => {
     const loadMore = async () => {
-      if (
-        loadingMore ||
-        !hasMore ||
-        window.scrollY + window.innerHeight <
-          document.documentElement.scrollHeight - 260
-      )
-        return;
+      if (loadingMore || !hasMore) return;
       setLoadingMore(true);
       try {
         const response = await fetch(
@@ -575,12 +592,17 @@ function Reviews({ data, locations, selectedLocationId, onLocationChange }: { da
         setLoadingMore(false);
       }
     };
-    const onScroll = () => {
-      void loadMore();
-    };
-    window.addEventListener("scroll", onScroll, { passive: true });
-    return () => window.removeEventListener("scroll", onScroll);
-  }, [hasMore, loadingMore, page]);
+    const sentinel = loadMoreRef.current;
+    if (!sentinel) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) void loadMore();
+      },
+      { root: null, rootMargin: "320px 0px", threshold: 0 },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [data.locationId, hasMore, loadingMore, page]);
   if (data.reportsEnabled === false)
     return (
       <>
@@ -597,31 +619,24 @@ function Reviews({ data, locations, selectedLocationId, onLocationChange }: { da
       />
       <div className="client-stats">
         <div>
-          <small>Total ratings loaded</small>
-          <strong>{ratings}</strong>
-          <span>Scroll to load more</span>
+          <small>Total ratings</small>
+          <strong>{totalRatings}</strong>
+          <span>{ratings} loaded on this page</span>
         </div>
         <div>
           <small>Average rating</small>
-          <strong>
-            {ratings
-              ? (
-                  scans.reduce((sum: number, row: any) => sum + row.rating, 0) /
-                  ratings
-                ).toFixed(1)
-              : "0.0"}
-          </strong>
-          <span>{ratings ? "Based on loaded ratings" : "No ratings yet"}</span>
+          <strong>{averageRating}</strong>
+          <span>{totalRatings ? "Based on all ratings" : "No ratings yet"}</span>
         </div>
         <div>
           <small>Private feedback</small>
-          <strong>{feedback.length}</strong>
-          <span>Private customer messages</span>
+          <strong>{totalFeedback}</strong>
+          <span>{feedback.length} loaded on this page</span>
         </div>
         <div>
           <small>Drafts copied</small>
-          <strong>{scans.filter((row: any) => row.copied).length}</strong>
-          <span>Review drafts copied</span>
+          <strong>{copiedCount}</strong>
+          <span>Across all ratings</span>
         </div>
       </div>
       <section className="client-card">
@@ -630,7 +645,7 @@ function Reviews({ data, locations, selectedLocationId, onLocationChange }: { da
             <h2>Recent ratings</h2>
             <p>20 ratings load at a time. Scroll down for older ratings.</p>
           </div>
-          <span className="pill pill-green">{ratings} loaded</span>
+          <span className="pill pill-green">{ratings} of {totalRatings} loaded</span>
         </div>
         {scans.length ? (
           scans.map((row: any, index: number) => (
@@ -706,6 +721,7 @@ function Reviews({ data, locations, selectedLocationId, onLocationChange }: { da
           </div>
         )}
       </section>
+      <div ref={loadMoreRef} aria-hidden="true" style={{ height: 1 }} />
       {loadingMore && (
         <p className="load-more-status">Loading older ratings…</p>
       )}
@@ -1066,6 +1082,15 @@ function Locations({ data }: { data: WorkspaceData }) {
     const refreshed = await fetch("/api/client/locations", { cache: "no-store" });
     const next = await readJson(refreshed); setLocations(next.locations || []); setMessage("Location restored.");
   }
+  async function deleteLocation(location: any) {
+    if (!window.confirm(`Permanently delete ${location.name}? Its location record and QR link will be removed. Historical scans and feedback will remain in account totals without this location label.`)) return;
+    setMessage("");
+    const response = await fetch("/api/client/locations", { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: location.id }) });
+    const body = await readJson(response);
+    if (!response.ok) { setMessage(body.error || "Unable to delete location."); return; }
+    setLocations(current => current.filter(item => item.id !== location.id));
+    setMessage("Location permanently deleted. Historical data was kept in account totals.");
+  }
   return (
     <>
       <Heading
@@ -1097,7 +1122,7 @@ function Locations({ data }: { data: WorkspaceData }) {
                 </div>
               <div className="location-actions">
                 <button className="btn btn-light btn-small" type="button" onClick={() => { setMessage(""); setEditing(location); }}>Edit</button>
-                {location.is_active ? <button className="btn btn-light btn-small btn-danger-soft" type="button" onClick={() => void disableLocation(location)}>Archive</button> : <button className="btn btn-light btn-small btn-restore" type="button" onClick={() => void restoreLocation(location)}>Restore</button>}
+                {location.is_active ? <button className="btn btn-light btn-small btn-danger-soft" type="button" onClick={() => void disableLocation(location)}>Archive</button> : <><button className="btn btn-light btn-small btn-restore" type="button" onClick={() => void restoreLocation(location)}>Restore</button><button className="btn btn-light btn-small btn-danger-soft" type="button" onClick={() => void deleteLocation(location)}>Delete</button></>}
               </div>
               </div>
               {location.is_active && qrImages[location.id] && (
