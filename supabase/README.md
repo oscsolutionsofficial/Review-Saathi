@@ -6,6 +6,9 @@ Run these files once in the Supabase SQL Editor, in this order:
 
 1. `final_schema.sql` — complete authoritative schema, policies, security grants, performance indexes, dashboard aggregation function, starter plans, retention index and one-pending-renewal constraint.
 2. `production_final.sql` — production hardening, location/branch management, per-location QR links, facilities and required RPCs.
+3. `security_hardening.sql` — closes server-only functions and table writes to browser roles.
+
+Then turn off **Allow new users to sign up** in Supabase Authentication, because only the Super Admin creates accounts.
 
 Then configure Supabase Auth URLs for the production app and run the Super Admin seed from the project README.
 
@@ -15,7 +18,7 @@ This handover contains one authoritative SQL file for a fresh project. For an ex
 
 ## Retention behavior
 
-For an existing project, run only `production_final.sql` in the Supabase SQL Editor. It combines hardening, plan cleanup, multi-location support, location-specific QR mapping and all required RPCs. The migration backfills each existing tenant with a default location and keeps the current tenant slug working.
+For an existing project, run `production_final.sql` and then `security_hardening.sql` in the Supabase SQL Editor. It combines hardening, plan cleanup, multi-location support, location-specific QR mapping and all required RPCs. The migration backfills each existing tenant with a default location and keeps the current tenant slug working.
 
 - Disabled clients remain restorable and visible in the archive workflow for 90 days.
 - The daily cron marks the tenant as archived by setting `deleted_at`; operational data is still retained.

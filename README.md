@@ -23,6 +23,8 @@ npm install
 npm run dev
 ```
 
+On Windows, double-click `start-dev-review-saathi.bat` for live edits. `start-review-saathi.bat` runs a fixed production build, so code changes appear there only after a restart.
+
 For QR testing from a phone on the same Wi-Fi, run `npm run dev:lan` and set `NEXT_PUBLIC_SITE_URL` to the computer's LAN URL.
 
 ## Main routes

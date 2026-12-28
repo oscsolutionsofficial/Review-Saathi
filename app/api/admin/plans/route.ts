@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireSuperAdmin } from "@/lib/supabase/require-super-admin";
+import { refreshAllReviewPages, refreshPublicPlans } from "@/lib/public-cache";
 import { PLAN_FEATURE_KEYS } from "@/lib/plan-access";
 
 function cleanFeatures(value: unknown) {
@@ -25,6 +26,8 @@ export async function PATCH(request: Request) {
     }
     const { data, error } = await auth.adminClient.from("plans").update({ name: name.slice(0, 80), price, duration_days: durationDays, max_locations: maxLocations, max_scans_per_month: maxScans, max_ai_drafts_per_month: maxAiDrafts, features: cleanFeatures(body?.features), is_active: Boolean(body?.is_active) }).eq("id", id).select("id,name,price,duration_days,max_scans_per_month,max_ai_drafts_per_month,max_locations,features,is_active,created_at").single();
     if (error) return NextResponse.json({ error: "Unable to update plan." }, { status: 500 });
+    refreshPublicPlans();
+    refreshAllReviewPages();
     await auth.adminClient.from("audit_log").insert({ actor_id: auth.user.id, action: "plan.updated", details: { plan_id: id } });
     return NextResponse.json({ plan: data });
   } catch (error) {

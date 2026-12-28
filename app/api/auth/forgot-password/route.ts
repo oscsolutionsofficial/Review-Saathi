@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { redirectTo } from "@/lib/redirect";
 import { createSupabaseAdmin } from "@/lib/supabase/admin";
 import { isGmailFallbackConfigured, sendPasswordResetEmail } from "@/lib/email";
 import { allowRequestDistributed, rateLimitHash, requestIp } from "@/lib/rate-limit";
@@ -10,22 +10,26 @@ export async function POST(request: Request) {
     allowRequestDistributed(`reset:ip:${requestIp(request)}`, 3, 15 * 60_000),
     allowRequestDistributed(`reset:email:${rateLimitHash(email)}`, 3, 15 * 60_000),
   ]);
-  if (!ipAllowed || !emailAllowed) return NextResponse.redirect(new URL("/login?error=rate_limited", request.url), { status: 303 });
-  const redirectTo = `${process.env.NEXT_PUBLIC_SITE_URL}/auth/callback`;
-  if (!isGmailFallbackConfigured()) return NextResponse.redirect(new URL("/login?error=reset_failed", request.url), { status: 303 });
+  if (!ipAllowed || !emailAllowed) return redirectTo("/login?error=rate_limited");
+  const callbackUrl = `${process.env.NEXT_PUBLIC_SITE_URL}/auth/callback`;
+  if (!isGmailFallbackConfigured()) return redirectTo("/login?error=reset_failed");
   const admin = createSupabaseAdmin();
-  const { data, error: linkError } = await admin.auth.admin.generateLink({ type: "recovery", email, options: { redirectTo } });
+  const { data, error: linkError } = await admin.auth.admin.generateLink({ type: "recovery", email, options: { redirectTo: callbackUrl } });
   const hashedToken = data?.properties?.hashed_token;
+  // Show the same result for unknown emails so this form cannot be used to
+  // find out who has an account.
+  if (linkError?.code === "user_not_found" || linkError?.status === 404)
+    return redirectTo("/login?reset=sent");
   if (linkError || !hashedToken) {
     console.error("Could not generate password reset link", linkError);
-    return NextResponse.redirect(new URL("/login?error=reset_failed", request.url), { status: 303 });
+    return redirectTo("/login?error=reset_failed");
   }
   try {
-    const recoveryLink = `${redirectTo}?token_hash=${encodeURIComponent(hashedToken)}&type=recovery`;
+    const recoveryLink = `${callbackUrl}?token_hash=${encodeURIComponent(hashedToken)}&type=recovery`;
     await sendPasswordResetEmail(email, recoveryLink);
-    return NextResponse.redirect(new URL("/login?reset=sent", request.url), { status: 303 });
+    return redirectTo("/login?reset=sent");
   } catch (sendError) {
     console.error("Gmail password reset email failed", sendError);
-    return NextResponse.redirect(new URL("/login?error=reset_failed", request.url), { status: 303 });
+    return redirectTo("/login?error=reset_failed");
   }
 }

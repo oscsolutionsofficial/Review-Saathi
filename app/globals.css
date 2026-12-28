@@ -3,5 +3,13 @@
 body { min-height: 100vh; }
 .next-shell { min-height: 100vh; }
 .error-text { color: #a33e3e; font-size: 12px; margin: 8px 0; }
+.form-error { color: #a33e3e; font-size: 13px; font-weight: 700; margin: 12px 0; }
 .auth-alert { border: 1px solid #efb7ae; background: #fff1ee; color: #9b3d32; border-radius: 9px; padding: 11px 13px; margin-bottom: 16px; font-size: 13px; line-height: 1.45; }
 .auth-success { border-color: #b8dcc5; background: #eef9f1; color: #267143; }
+
+/* Line the closing banner up with the sections above it. */
+@media (min-width: 901px) { .cta-section .cta-inner { width: min(1280px, calc(100% - 96px)); } }
+
+/* Keep the plan buttons on one line whatever the number of features. */
+.pricing-grid .price-card { display: flex; flex-direction: column; }
+.pricing-grid .price-card ul { flex: 1; min-height: 0; margin-bottom: 24px; }

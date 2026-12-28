@@ -11,7 +11,7 @@ export async function POST(request: Request) {
     !(await allowRequestDistributed(`scan:${requestIp(request)}`, 30, 60_000))
   )
     return NextResponse.json({ error: "Too many requests" }, { status: 429 });
-  const parsed = reviewScanSchema.safeParse(await request.json());
+  const parsed = reviewScanSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success)
     return NextResponse.json({ error: "Invalid scan" }, { status: 400 });
   const admin = createSupabaseAdmin();

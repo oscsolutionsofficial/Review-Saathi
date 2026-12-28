@@ -16,11 +16,18 @@ const tabs: Array<[Tab, string, string]> = [
   ["settings", "⚙", "My profile"],
 ];
 tabs.splice(3, 0, ["locations", "⌖", "Locations"]);
-const cache = new Map<string, WorkspaceData>();
+const CACHE_MS = 60_000;
+const cache = new Map<string, { value: WorkspaceData; savedAt: number }>();
 const pending = new Map<string, Promise<WorkspaceData>>();
 
+function cached(key: string) {
+  const entry = cache.get(key);
+  return entry && Date.now() - entry.savedAt < CACHE_MS ? entry.value : undefined;
+}
+
 function cacheKey(tab: Tab, locationId = "") {
-  return `${tab}:${locationId || "all"}`;
+  const filtered = tab === "dashboard" || tab === "reviews";
+  return `${tab}:${(filtered && locationId) || "all"}`;
 }
 
 async function readJson(response: Response) {
@@ -45,7 +52,7 @@ async function getTabData(tab: Tab, force = false, locationId = "") {
   const key = cacheKey(tab, locationId);
   // Location status can change from another tab/session, so never render a
   // stale cached locations list.
-  const existing = force || tab === "locations" ? undefined : cache.get(key);
+  const existing = force || tab === "locations" ? undefined : cached(key);
   if (existing) return existing;
   const running = pending.get(key);
   if (running) return running;
@@ -64,7 +71,7 @@ async function getTabData(tab: Tab, force = false, locationId = "") {
       const body = await readJson(response);
       if (!response.ok)
         throw new Error(body.error || "Unable to load this page.");
-      cache.set(key, body);
+      cache.set(key, { value: body, savedAt: Date.now() });
       return body;
     })
     .finally(() => pending.delete(key));
@@ -91,9 +98,9 @@ function average(counts: number[]) {
 export default function ClientConsole({ initialTab }: { initialTab: Tab }) {
   const [active, setActive] = useState<Tab>(initialTab);
   const [data, setData] = useState<WorkspaceData | null>(
-    () => cache.get(initialTab) || null,
+    () => cached(cacheKey(initialTab)) || null,
   );
-  const [loading, setLoading] = useState(!cache.has(initialTab));
+  const [loading, setLoading] = useState(!cached(cacheKey(initialTab)));
   const [error, setError] = useState("");
   const [open, setOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -101,24 +108,41 @@ export default function ClientConsole({ initialTab }: { initialTab: Tab }) {
   const [locations, setLocations] = useState<any[]>([]);
   const [selectedLocationId, setSelectedLocationId] = useState("");
   const [support, setSupport] = useState<{ priority: boolean; whatsapp: string }>({ priority: false, whatsapp: "" });
+  const [businessTenant, setBusinessTenant] = useState<WorkspaceData | null>(null);
+  // Only the newest request may update the page when tabs change quickly.
+  const loadId = useRef(0);
   const accountRef = useRef<HTMLDivElement>(null);
 
   async function load(tab: Tab, force = false, locationId = selectedLocationId) {
-    const cached = force ? undefined : cache.get(cacheKey(tab, locationId));
+    const id = ++loadId.current;
+    const saved = force ? undefined : cached(cacheKey(tab, locationId));
     setError("");
-    setData((current) => cached || (force ? current : null));
-    setLoading(!cached && !force);
+    setData((current) => saved || (force ? current : null));
+    setLoading(!saved && !force);
     if (force) setRefreshing(true);
     try {
-      setData(await getTabData(tab, force, locationId));
+      const next = await getTabData(tab, force, locationId);
+      if (id !== loadId.current) return;
+      setData(next);
+      if (next.tenant) setBusinessTenant(next.tenant);
+      if (tab === "locations") setLocations(next.locations || []);
     } catch (reason) {
+      if (id !== loadId.current) return;
       setError(
         reason instanceof Error ? reason.message : "Unable to load this page.",
       );
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (id === loadId.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
+  }
+
+  // Every screen shows location details, so drop all saved copies after an edit.
+  async function onLocationsChanged() {
+    cache.clear();
+    await load("locations", true);
   }
 
   function navigate(tab: Tab) {
@@ -151,10 +175,13 @@ export default function ClientConsole({ initialTab }: { initialTab: Tab }) {
     const initialLocation = new URLSearchParams(window.location.search).get("location") || "";
     setSelectedLocationId(initialLocation);
     void load(initialTab, false, initialLocation);
-    void fetch("/api/client/locations", { cache: "no-store" })
-      .then((response) => response.ok ? response.json() : null)
-      .then((value) => { if (value?.locations) setLocations(value.locations); })
-      .catch(() => undefined);
+    if (initialTab !== "locations")
+      void getTabData("locations")
+        .then((value) => {
+          setLocations(value.locations || []);
+          if (value.tenant) setBusinessTenant((current) => current || value.tenant);
+        })
+        .catch(() => undefined);
     void fetch("/api/client/support", { cache: "no-store" }).then((response) => response.ok ? response.json() : null).then((value) => { if (value) setSupport(value); }).catch(() => undefined);
     const onPopState = () => {
       const next = tabFromPath(window.location.pathname);
@@ -178,7 +205,7 @@ export default function ClientConsole({ initialTab }: { initialTab: Tab }) {
     return () => document.removeEventListener("click", close);
   }, []);
 
-  const tenant = data?.tenant || cache.get(cacheKey("dashboard", selectedLocationId))?.tenant;
+  const tenant = businessTenant || data?.tenant;
   const businessName = tenant?.name || "Business workspace";
   const avatar =
     businessName
@@ -275,7 +302,8 @@ export default function ClientConsole({ initialTab }: { initialTab: Tab }) {
                 className={active === key ? "active" : ""}
                 onClick={() => navigate(key)}
                 onMouseEnter={() => {
-                  void getTabData(key).catch(() => undefined);
+                  if (key !== active && key !== "locations")
+                    void getTabData(key, false, selectedLocationId).catch(() => undefined);
                 }}
               >
                 <span>{icon}</span>
@@ -331,7 +359,7 @@ export default function ClientConsole({ initialTab }: { initialTab: Tab }) {
               <strong>{error}</strong>
               <button
                 className="btn btn-outline"
-                onClick={() => void load(active)}
+                onClick={() => void load(active, true)}
               >
                 Try again
               </button>
@@ -344,6 +372,7 @@ export default function ClientConsole({ initialTab }: { initialTab: Tab }) {
               locations={locations}
               selectedLocationId={selectedLocationId}
               onLocationChange={changeLocation}
+              onLocationsChanged={onLocationsChanged}
             />
           )}
         </section>
@@ -359,6 +388,7 @@ function TabContent({
   locations,
   selectedLocationId,
   onLocationChange,
+  onLocationsChanged,
 }: {
   tab: Tab;
   data: WorkspaceData;
@@ -366,11 +396,12 @@ function TabContent({
   locations: any[];
   selectedLocationId: string;
   onLocationChange: (locationId: string) => void;
+  onLocationsChanged: () => Promise<void>;
 }) {
   if (tab === "dashboard") return <Dashboard data={data} locations={locations} selectedLocationId={selectedLocationId} onLocationChange={onLocationChange} />;
   if (tab === "reviews") return <Reviews data={data} locations={locations} selectedLocationId={selectedLocationId} onLocationChange={onLocationChange} />;
   if (tab === "qr") return <Qr data={data} />;
-  if (tab === "locations") return <Locations data={data} />;
+  if (tab === "locations") return <Locations data={data} onChanged={onLocationsChanged} />;
   if (tab === "renew") return <Renew data={data} />;
   return <Settings data={data} navigate={navigate} />;
 }
@@ -543,6 +574,7 @@ function Reviews({ data, locations, selectedLocationId, onLocationChange }: { da
     Boolean(data.hasMoreScans || data.hasMoreFeedback),
   );
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const loadMoreRef = useRef<HTMLDivElement>(null);
   const ratings = scans.length;
   const totalRatings = Number(data.totalScans ?? ratings);
@@ -571,6 +603,7 @@ function Reviews({ data, locations, selectedLocationId, onLocationChange }: { da
     setFeedback(data.feedback || []);
     setPage(Number(data.page || 1));
     setHasMore(Boolean(data.hasMoreScans || data.hasMoreFeedback));
+    setLoadFailed(false);
   }, [data]);
   useEffect(() => {
     const loadMore = async () => {
@@ -588,6 +621,10 @@ function Reviews({ data, locations, selectedLocationId, onLocationChange }: { da
         setFeedback((current) => [...current, ...(next.feedback || [])]);
         setPage(next.page || page + 1);
         setHasMore(Boolean(next.hasMoreScans || next.hasMoreFeedback));
+      } catch {
+        // Stop here instead of retrying the same failed page again and again.
+        setHasMore(false);
+        setLoadFailed(true);
       } finally {
         setLoadingMore(false);
       }
@@ -727,7 +764,9 @@ function Reviews({ data, locations, selectedLocationId, onLocationChange }: { da
       )}
       {!hasMore && ratings > 0 && (
         <p className="load-more-status">
-          You’ve reached the end of the ratings.
+          {loadFailed
+            ? "Older ratings could not be loaded. Press Refresh to try again."
+            : "You’ve reached the end of the ratings."}
         </p>
       )}
     </>
@@ -1000,10 +1039,12 @@ function Renew({ data }: { data: WorkspaceData }) {
     </>
   );
 }
-function Locations({ data }: { data: WorkspaceData }) {
-  const [locations, setLocations] = useState<any[]>(data.locations || []);
+const NO_LOCATIONS: any[] = [];
+function Locations({ data, onChanged }: { data: WorkspaceData; onChanged: () => Promise<void> }) {
+  const locations = (data.locations || NO_LOCATIONS) as any[];
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
+  const [formError, setFormError] = useState("");
   const [editing, setEditing] = useState<any | null>(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [qrImages, setQrImages] = useState<Record<string, string>>({});
@@ -1020,6 +1061,7 @@ function Locations({ data }: { data: WorkspaceData }) {
     event.preventDefault();
     setSaving(true);
     setMessage("");
+    setFormError("");
     const form = new FormData(event.currentTarget);
     try {
       const response = await fetch("/api/client/locations", {
@@ -1038,16 +1080,11 @@ function Locations({ data }: { data: WorkspaceData }) {
       const body = await readJson(response);
       if (!response.ok)
         throw new Error(body.error || "Unable to create location.");
-      const refreshed = await fetch("/api/client/locations", {
-        cache: "no-store",
-      });
-      const next = await readJson(refreshed);
-      setLocations(next.locations || []);
-      event.currentTarget.reset();
       setShowCreateForm(false);
       setMessage("Location created. Its QR link is ready.");
+      await onChanged();
     } catch (reason) {
-      setMessage(
+      setFormError(
         reason instanceof Error ? reason.message : "Unable to create location.",
       );
     } finally {
@@ -1055,15 +1092,15 @@ function Locations({ data }: { data: WorkspaceData }) {
     }
   }
   async function saveLocation(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setSaving(true); setMessage("");
+    event.preventDefault(); setSaving(true); setMessage(""); setFormError("");
     const form = new FormData(event.currentTarget);
     try {
       const response = await fetch("/api/client/locations", { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: editing.id, slug: editing.slug, name: form.get("name"), business_type: form.get("business_type"), city: form.get("city"), place_id: form.get("place_id"), logo_url: form.get("logo_url"), languages: String(form.get("languages") || "English").split(",").map(item => item.trim()).filter(Boolean), services: String(form.get("services") || "").split(",").map(item => item.trim()).filter(Boolean), custom_tags: String(form.get("custom_tags") || "").split(",").map(item => item.trim()).filter(Boolean) }) });
       const body = await readJson(response);
       if (!response.ok) throw new Error(body.error || "Unable to update location.");
-      const refreshed = await fetch("/api/client/locations", { cache: "no-store" });
-      const next = await readJson(refreshed); setLocations(next.locations || []); setEditing(null); setMessage("Location updated.");
-    } catch (reason) { setMessage(reason instanceof Error ? reason.message : "Unable to update location."); }
+      setEditing(null); setMessage("Location updated.");
+      await onChanged();
+    } catch (reason) { setFormError(reason instanceof Error ? reason.message : "Unable to update location."); }
     finally { setSaving(false); }
   }
   async function disableLocation(location: any) {
@@ -1072,15 +1109,16 @@ function Locations({ data }: { data: WorkspaceData }) {
     const response = await fetch("/api/client/locations", { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: location.id }) });
     const body = await readJson(response);
     if (!response.ok) { setMessage(body.error || "Unable to disable location."); return; }
-    setLocations(current => current.filter(item => item.id !== location.id)); setMessage("Location archived. Existing data was kept.");
+    setMessage("Location archived. Existing data was kept.");
+    await onChanged();
   }
   async function restoreLocation(location: any) {
     setMessage("");
     const response = await fetch("/api/client/locations", { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: location.id, is_active: true }) });
     const body = await readJson(response);
     if (!response.ok) { setMessage(body.error || "Unable to restore location."); return; }
-    const refreshed = await fetch("/api/client/locations", { cache: "no-store" });
-    const next = await readJson(refreshed); setLocations(next.locations || []); setMessage("Location restored.");
+    setMessage("Location restored.");
+    await onChanged();
   }
   async function deleteLocation(location: any) {
     if (!window.confirm(`Permanently delete ${location.name}? Its location record and QR link will be removed. Historical scans and feedback will remain in account totals without this location label.`)) return;
@@ -1088,8 +1126,8 @@ function Locations({ data }: { data: WorkspaceData }) {
     const response = await fetch("/api/client/locations", { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: location.id }) });
     const body = await readJson(response);
     if (!response.ok) { setMessage(body.error || "Unable to delete location."); return; }
-    setLocations(current => current.filter(item => item.id !== location.id));
     setMessage("Location permanently deleted. Historical data was kept in account totals.");
+    await onChanged();
   }
   return (
     <>
@@ -1097,6 +1135,11 @@ function Locations({ data }: { data: WorkspaceData }) {
         title="Locations"
         description="Manage branches and create a separate review QR for each location."
       />
+      {message && (
+        <p className="settings-save-message" role="status">
+          {message}
+        </p>
+      )}
       <div className="client-card">
         <div className="client-card-heading">
           <div>
@@ -1121,7 +1164,7 @@ function Locations({ data }: { data: WorkspaceData }) {
                   <small>{location.business_type || "Business location"}{location.city ? ` · ${location.city}` : ""}</small>
                 </div>
               <div className="location-actions">
-                <button className="btn btn-light btn-small" type="button" onClick={() => { setMessage(""); setEditing(location); }}>Edit</button>
+                <button className="btn btn-light btn-small" type="button" onClick={() => { setMessage(""); setFormError(""); setEditing(location); }}>Edit</button>
                 {location.is_active ? <button className="btn btn-light btn-small btn-danger-soft" type="button" onClick={() => void disableLocation(location)}>Archive</button> : <><button className="btn btn-light btn-small btn-restore" type="button" onClick={() => void restoreLocation(location)}>Restore</button><button className="btn btn-light btn-small btn-danger-soft" type="button" onClick={() => void deleteLocation(location)}>Delete</button></>}
               </div>
               </div>
@@ -1149,12 +1192,13 @@ function Locations({ data }: { data: WorkspaceData }) {
         <form className="client-card client-settings-form location-editor-modal" onSubmit={saveLocation}>
           <div className="client-card-heading"><div><h2>Edit {editing.name}</h2><p>Update branch details without changing its public QR link.</p></div><button className="btn btn-light" type="button" onClick={() => setEditing(null)}>Cancel</button></div>
           <div className="client-form-grid"><Field id="edit-location-name" name="name" label="Location name" value={editing.name || ""} required/><Field id="edit-location-type" name="business_type" label="Business type" value={editing.business_type || ""} required/><Field id="edit-location-city" name="city" label="City / area" value={editing.city || ""} required/><Field id="edit-location-place-id" name="place_id" label="Google Place ID or review link" value={editing.place_id || ""}/><Field id="edit-location-logo" name="logo_url" label="Branch logo URL" value={editing.logo_url || ""} wide/><LanguagePicker name="languages" label="Review languages" value={editing.languages || ["English"]} wide/><Field id="edit-location-services" name="services" label="Facilities / services" value={(editing.services || []).join(", ")} wide/><Field id="edit-location-tags" name="custom_tags" label="Review tags" value={(editing.custom_tags || []).join(", ")} wide/></div>
+          {formError && <p className="form-error" role="alert">{formError}</p>}
           <button className="btn btn-primary" type="submit" disabled={saving}>{saving ? "Saving…" : "Save location"}</button>
         </form>
         </div>
       )}
       {canCreateLocation && !showCreateForm && (
-        <button className="btn btn-primary location-add-button" type="button" onClick={() => { setMessage(""); setShowCreateForm(true); }}>+ Add location</button>
+        <button className="btn btn-primary location-add-button" type="button" onClick={() => { setMessage(""); setFormError(""); setShowCreateForm(true); }}>+ Add location</button>
       )}
       {canCreateLocation && showCreateForm && (
         <div className="location-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowCreateForm(false); }}>
@@ -1197,9 +1241,9 @@ function Locations({ data }: { data: WorkspaceData }) {
             <Field id="location-services" name="services" label="Facilities / services" value="" wide/>
             <Field id="location-tags" name="custom_tags" label="Review tags" value="" wide/>
           </div>
-          {message && (
+          {formError && (
             <p className="form-error" role="alert">
-              {message}
+              {formError}
             </p>
           )}
           <button className="btn btn-primary" type="submit" disabled={saving}>
@@ -1207,11 +1251,6 @@ function Locations({ data }: { data: WorkspaceData }) {
           </button>
         </form>
         </div>
-      )}
-      {message && !canCreateLocation && (
-        <p className="form-error" role="alert">
-          {message}
-        </p>
       )}
     </>
   );

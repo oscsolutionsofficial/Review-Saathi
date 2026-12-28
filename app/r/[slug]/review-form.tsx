@@ -6,6 +6,7 @@ type Props = {
   slug: string;
   businessName: string;
   city: string;
+  welcomeMessage: string;
   logoUrl: string;
   languages: string[];
   services: string[];
@@ -13,6 +14,15 @@ type Props = {
   placeId: string;
   allowPrivateFeedback: boolean;
 };
+
+const MAX_TAGS = 10;
+
+// The same options mean different things for a happy and an unhappy customer.
+function ratingMood(rating: number) {
+  if (rating === 0 || rating >= 4) return { mood: "good", question: "What did you like?" };
+  if (rating === 3) return { mood: "mixed", question: "What stood out?" };
+  return { mood: "low", question: "What went wrong?" };
+}
 
 async function copyText(value: string) {
   if (navigator.clipboard?.writeText) {
@@ -49,6 +59,7 @@ export default function ReviewForm({
   slug,
   businessName,
   city,
+  welcomeMessage,
   logoUrl,
   languages,
   services,
@@ -76,16 +87,12 @@ export default function ReviewForm({
   const [languageOpenUp, setLanguageOpenUp] = useState(false);
   const [lengthOpen, setLengthOpen] = useState(false);
   const [lengthOpenUp, setLengthOpenUp] = useState(false);
+  // One customer visit is one scan, however many times drafts are created.
+  const copiedOnce = useRef(false);
+  const sentFeedback = useRef("");
   const languageMenuRef = useRef<HTMLDivElement>(null);
   const serviceMenuRef = useRef<HTMLDivElement>(null);
   const lengthMenuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const field = document.querySelector<HTMLLabelElement>(
-      'label[for="private-feedback"]',
-    )?.parentElement;
-    if (field) field.hidden = !allowPrivateFeedback;
-  }, [allowPrivateFeedback]);
 
   useEffect(() => {
     function closeLanguageMenu(event: MouseEvent) {
@@ -99,9 +106,20 @@ export default function ReviewForm({
     return () => document.removeEventListener("mousedown", closeLanguageMenu);
   }, []);
 
+  // Drafts must always match the choices shown above them.
+  function clearDrafts() {
+    setSelectedDraft(0);
+    setDrafts([]);
+    setError("");
+  }
+
   async function generateDraft() {
     if (!rating) {
       setError("Please select a rating before creating review drafts.");
+      return;
+    }
+    if (!selected.length && !selectedServices.length) {
+      setError("Please select at least one option, so the draft matches your visit.");
       return;
     }
     if (loading || scanLimitReached) return;
@@ -116,7 +134,7 @@ export default function ReviewForm({
       const response = await fetch("/api/review/draft", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ slug, rating, tags: selected, servicesUsed: selectedServices, language, length: reviewLength }),
+        body: JSON.stringify({ slug, rating, tags: selected, servicesUsed: selectedServices, language, length: reviewLength, scanId: scanId || undefined }),
       });
       const data = await response.json();
       if (!response.ok || !data.drafts?.length)
@@ -130,17 +148,17 @@ export default function ReviewForm({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           slug,
+          scanId: scanId || undefined,
           rating,
           tags: selected,
           servicesUsed: selectedServices,
           language,
-          copied: false,
+          copied: copiedOnce.current,
         }),
       });
       const scanData = await scanResponse.json();
       if (!scanResponse.ok || !scanData.scanId) {
         setDrafts([]);
-        setScanId("");
         if (scanResponse.status === 402 && scanData.error?.toLowerCase().includes("scan limit")) {
           setScanLimitReached(true);
         }
@@ -167,33 +185,45 @@ export default function ReviewForm({
     setError("");
     try {
       await copyText(draft);
-      const response = await fetch("/api/review/scan", {
+      const feedback = allowPrivateFeedback ? privateFeedback.trim() : "";
+      // `keepalive` lets the save finish even if this tab moves to Google.
+      const saving = fetch("/api/review/scan", {
         method: "POST",
+        keepalive: true,
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           slug,
           scanId: scanId || undefined,
           rating,
           tags: selected,
+          servicesUsed: selectedServices,
           language,
           copied: true,
-          privateFeedback: allowPrivateFeedback
-            ? privateFeedback.trim() || undefined
-            : undefined,
+          privateFeedback: feedback && feedback !== sentFeedback.current ? feedback : undefined,
         }),
       });
+      // Open Google right after the tap; phones block a tab opened after a wait.
+      const place = placeId.trim();
+      if (place) {
+        const googleUrl = /^https?:\/\//i.test(place)
+          ? place
+          : `https://search.google.com/local/writereview?placeid=${encodeURIComponent(place)}`;
+        const tab = window.open("", "_blank");
+        if (tab) {
+          tab.opener = null;
+          tab.location.replace(googleUrl);
+        } else window.location.assign(googleUrl);
+      }
+      const response = await saving;
       const data = await response.json();
       if (!response.ok)
         throw new Error(data.error || "Could not save your review activity.");
-      if (!placeId.trim())
+      copiedOnce.current = true;
+      sentFeedback.current = feedback;
+      if (!place)
         throw new Error(
-          "This business has not connected its Google review link yet. Please contact the business.",
+          "Your review is copied, but this business has not connected its Google review link yet. Please contact the business.",
         );
-      const googleUrl = /^https?:\/\//i.test(placeId)
-        ? placeId
-        : `https://search.google.com/local/writereview?placeid=${encodeURIComponent(placeId.trim())}`;
-      const target = window.open(googleUrl, "_blank", "noopener,noreferrer");
-      if (!target) window.location.assign(googleUrl);
     } catch (reason) {
       setError(
         reason instanceof Error
@@ -223,7 +253,7 @@ export default function ReviewForm({
             </div>
           )}
           <h1>{businessName}</h1>
-          <p>{city ? `${city} · ` : ""}Tell us about your visit</p>
+          <p>{city ? `${city} · ` : ""}{welcomeMessage || "Tell us about your visit"}</p>
         </div>
         <label className="rating-label">How was your visit?</label>
         <div className={`rating ${error && !rating ? "rating-error" : ""}`} aria-label="Choose a rating">
@@ -234,11 +264,9 @@ export default function ReviewForm({
               className={value <= rating ? "active" : ""}
               key={value}
               onClick={() => {
+                if (rating && ratingMood(value).mood !== ratingMood(rating).mood) setSelected([]);
                 setRating(value);
-                setError("");
-                setSelectedDraft(0);
-                setDrafts([]);
-                setScanId("");
+                clearDrafts();
               }}
             >
               {value <= rating ? "★" : "☆"}
@@ -246,7 +274,7 @@ export default function ReviewForm({
           ))}
         </div>
         <div className="rating-label">
-          What did you like?{" "}
+          {ratingMood(rating).question}{" "}
           <span className="muted">(Select all that apply)</span>
         </div>
         <div className="review-tags">
@@ -255,13 +283,15 @@ export default function ReviewForm({
               type="button"
               key={tag}
               className={`review-tag ${selected.includes(tag) ? "active" : ""}`}
-              onClick={() =>
+              disabled={!selected.includes(tag) && selected.length >= MAX_TAGS}
+              onClick={() => {
+                clearDrafts();
                 setSelected((current) =>
                   current.includes(tag)
                     ? current.filter((item) => item !== tag)
                     : [...current, tag],
-                )
-              }
+                );
+              }}
             >
               {tag}
             </button>
@@ -309,7 +339,10 @@ export default function ReviewForm({
                         role="option"
                         aria-selected={checked}
                         disabled={!checked && selectedServices.length >= 3}
-                        onClick={() => setSelectedServices((current) => checked ? current.filter((item) => item !== service) : [...current, service])}
+                        onClick={() => {
+                          clearDrafts();
+                          setSelectedServices((current) => checked ? current.filter((item) => item !== service) : [...current, service]);
+                        }}
                       >
                         <span>{service}</span>
                         <span className={`service-check ${checked ? "checked" : ""}`} aria-hidden="true" />
@@ -356,9 +389,7 @@ export default function ReviewForm({
                     onClick={() => {
                       setLanguage(item);
                       setLanguageOpen(false);
-                      setSelectedDraft(0);
-                      setDrafts([]);
-                      setScanId("");
+                      clearDrafts();
                     }}
                   >
                     <span>{item}</span>
@@ -414,9 +445,7 @@ export default function ReviewForm({
                     onClick={() => {
                       setReviewLength(value as "short" | "standard" | "detailed");
                       setLengthOpen(false);
-                      setSelectedDraft(0);
-                      setDrafts([]);
-                      setScanId("");
+                      clearDrafts();
                     }}
                   >
                     <span>{label}</span>
@@ -470,6 +499,7 @@ export default function ReviewForm({
               }
               rows={5}
             />
+            {allowPrivateFeedback && (
             <div className="field">
               <label htmlFor="private-feedback">
                 Private feedback <span className="muted">(Optional)</span>
@@ -483,10 +513,11 @@ export default function ReviewForm({
                 placeholder="Tell the business what they can improve."
               />
             </div>
+            )}
             <button
               className="btn btn-primary"
               type="button"
-              disabled={posting}
+              disabled={posting || loading}
               onClick={copyAndOpen}
             >
               {posting ? "Opening Google…" : "Copy and open Google review ↗"}
@@ -496,8 +527,12 @@ export default function ReviewForm({
         <div className="review-footer">
           Your review is never submitted automatically. You can edit it before
           posting on Google.
-          <br />
-          Private feedback is shared only with the business.
+          {allowPrivateFeedback && (
+            <>
+              <br />
+              Private feedback is shared only with the business.
+            </>
+          )}
         </div>
       </div>
     </main>

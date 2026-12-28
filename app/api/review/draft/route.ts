@@ -12,7 +12,7 @@ export async function POST(request: Request) {
     !(await allowRequestDistributed(`draft:${requestIp(request)}`, 10, 60_000))
   )
     return NextResponse.json({ error: "Too many requests" }, { status: 429 });
-  const parsed = reviewDraftSchema.safeParse(await request.json());
+  const parsed = reviewDraftSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success)
     return NextResponse.json(
       { error: "Invalid review details" },
@@ -51,25 +51,18 @@ export async function POST(request: Request) {
       { error: "This language is not enabled for this business." },
       { status: 403 },
     );
-  const { data: subscription } = await admin
-    .from("subscriptions")
-    .select("start_date,plans(max_scans_per_month)")
-    .eq("tenant_id", tenant.id)
-    .eq("status", "active")
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  const plan = Array.isArray(subscription?.plans)
-    ? subscription?.plans[0]
-    : subscription?.plans;
-  const scanLimit = Number(plan?.max_scans_per_month || 0);
-  if (subscription?.start_date && scanLimit > 0) {
+  const scanLimit = Number(access.plan?.max_scans_per_month || 0);
+  if (access.startDate && scanLimit > 0) {
     const { count: usedScans } = await admin
       .from("scans")
       .select("id", { count: "exact", head: true })
       .eq("tenant_id", tenant.id)
-      .gte("created_at", subscription.start_date);
-    if ((usedScans ?? 0) >= scanLimit)
+      .gte("created_at", access.startDate);
+    // A customer whose scan is already counted may still regenerate drafts.
+    const { data: ownScan } = (usedScans ?? 0) >= scanLimit && parsed.data.scanId
+      ? await admin.from("scans").select("id").eq("id", parsed.data.scanId).eq("tenant_id", tenant.id).maybeSingle()
+      : { data: null };
+    if ((usedScans ?? 0) >= scanLimit && !ownScan)
       return NextResponse.json(
         {
           error:
@@ -78,22 +71,19 @@ export async function POST(request: Request) {
         { status: 402 },
       );
   }
-  const { data: profile } = await admin
-    .from("profiles")
-    .select("business_type,city")
-    .eq("tenant_id", tenant.id)
-    .maybeSingle();
   try {
+    // One business cannot run up the AI bill: past this limit the free templates are used.
+    const allowAi = await allowRequestDistributed(`draft:tenant:${tenant.id}`, 200, 60 * 60_000);
     const drafts = await createReviewDrafts({
       businessName: location.name || tenant.name,
-      businessType: location.business_type || profile?.business_type || "local business",
-      city: location.city || profile?.city || "",
+      businessType: location.business_type || "local business",
+      city: location.city || "",
       rating: parsed.data.rating,
       tags: parsed.data.tags,
       servicesUsed,
       language: parsed.data.language,
       length: parsed.data.length,
-    });
+    }, allowAi);
     return NextResponse.json({ draft: drafts[0], drafts });
   } catch {
     return NextResponse.json(

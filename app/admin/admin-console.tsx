@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
+import PasswordInput from "@/app/password-visibility";
 import { getPlanPeriodLabel, getPlanPeriodSuffix } from "@/lib/plan-period";
 
 type Client = {
@@ -218,18 +219,6 @@ export default function AdminConsole() {
           displayName: data.displayName || "Super Admin",
           email: data.email || "",
         });
-        const name = document.querySelector<HTMLElement>(
-          ".console-user > span:first-child",
-        );
-        const avatar = document.querySelector<HTMLElement>(".admin-avatar");
-        if (name) name.textContent = data.displayName || "Super Admin";
-        if (avatar)
-          avatar.textContent = String(data.displayName || "SA")
-            .split(/\s+/)
-            .map((part: string) => part[0])
-            .join("")
-            .slice(0, 2)
-            .toUpperCase();
       })
       .catch(() => undefined);
   }, []);
@@ -255,32 +244,28 @@ export default function AdminConsole() {
     setMobileOpen(false);
     setProfileOpen(false);
   }
+  // The form shows any error thrown here and keeps what was typed.
   async function saveClient(form: FormData) {
-    try {
-      const payload = {
-        id: selected?.id,
-        name: String(form.get("name")),
-        city: String(form.get("city")),
-        plan: String(form.get("plan")),
-        status: String(form.get("status")),
-        owner: String(form.get("owner")),
-        ...(modal === "add" ? { password: String(form.get("password")) } : {}),
-      };
-      const response = await fetch("/api/admin/clients", {
-        method: modal === "edit" ? "PATCH" : "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      await json(response);
-      setModal(null);
-      setSelected(null);
-      setNotice(modal === "edit" ? "Client updated." : "Client created.");
-      await load();
-    } catch (reason) {
-      setNotice(
-        reason instanceof Error ? reason.message : "Unable to save client.",
-      );
-    }
+    const payload = {
+      id: selected?.id,
+      name: String(form.get("name")),
+      city: String(form.get("city")),
+      plan: String(form.get("plan")),
+      status: String(form.get("status")),
+      renew: form.get("renew") === "on",
+      owner: String(form.get("owner")),
+      ...(modal === "add" ? { password: String(form.get("password")) } : {}),
+    };
+    const response = await fetch("/api/admin/clients", {
+      method: modal === "edit" ? "PATCH" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    await json(response);
+    setModal(null);
+    setSelected(null);
+    setNotice(modal === "edit" ? "Client updated." : "Client created.");
+    await load(true);
   }
   async function removeClient(client: Client) {
     if (!window.confirm(`Disable ${client.name}?`)) return;
@@ -293,7 +278,7 @@ export default function AdminConsole() {
         }),
       );
       setNotice("Client disabled.");
-      await load();
+      await load(true);
     } catch (reason) {
       setNotice(
         reason instanceof Error ? reason.message : "Unable to disable client.",
@@ -310,7 +295,7 @@ export default function AdminConsole() {
         }),
       );
       setNotice("Client restored.");
-      await load();
+      await load(true);
     } catch (reason) {
       setNotice(
         reason instanceof Error ? reason.message : "Unable to restore client.",
@@ -331,7 +316,7 @@ export default function AdminConsole() {
   const content = loading ? (
     <Loading />
   ) : error ? (
-    <ErrorState message={error} retry={load} />
+    <ErrorState message={error} retry={() => void load()} />
   ) : (
     <>
       {active === "Overview" && (
@@ -367,14 +352,18 @@ export default function AdminConsole() {
         <Plans plans={workspace.plans} edit={(plan) => setPlanSelected(plan)} />
       )}
       {active === "Renewals" && (
-        <Renewals rows={workspace.renewals} refresh={load} />
+        <Renewals rows={workspace.renewals} refresh={() => load(true)} />
       )}
       {active === "Payments" && (
         <Payments rows={workspace.payments} metrics={workspace.metrics} />
       )}
       {active === "Audit log" && <Audit rows={workspace.audit} />}
       {active === "Settings" && (
-        <Settings settings={workspace.settings} profile={profile} />
+        <Settings
+          settings={workspace.settings}
+          profile={profile}
+          onProfileSaved={(displayName) => setProfile((current) => ({ ...current, displayName }))}
+        />
       )}
     </>
   );
@@ -530,7 +519,7 @@ export default function AdminConsole() {
           onSaved={async () => {
             setPlanSelected(null);
             setNotice("Plan updated everywhere.");
-            await load();
+            await load(true);
           }}
         />
       )}
@@ -1164,11 +1153,15 @@ function Audit({ rows }: { rows: any[] }) {
 function Settings({
   settings,
   profile,
+  onProfileSaved,
 }: {
   settings: Record<string, any>;
   profile: { displayName: string; email: string };
+  onProfileSaved: (displayName: string) => void;
 }) {
   const [name, setName] = useState(profile.displayName);
+  // The profile can finish loading after this screen opens.
+  useEffect(() => setName(profile.displayName), [profile.displayName]);
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [saving, setSaving] = useState(false);
@@ -1190,18 +1183,7 @@ function Settings({
       const data = await response.json();
       if (!response.ok)
         throw new Error(data.error || "Unable to save profile.");
-      const headerName = document.querySelector<HTMLElement>(
-        ".console-user > span:first-child",
-      );
-      const avatar = document.querySelector<HTMLElement>(".admin-avatar");
-      if (headerName) headerName.textContent = name;
-      if (avatar)
-        avatar.textContent = name
-          .split(/\\s+/)
-          .map((part) => part[0])
-          .join("")
-          .slice(0, 2)
-          .toUpperCase();
+      onProfileSaved(data.displayName || name);
       setMessage("Profile updated everywhere.");
     } catch (reason) {
       setMessage(
@@ -1309,9 +1291,8 @@ function Settings({
         <form onSubmit={changePassword}>
           <div className="field">
             <label htmlFor="admin-new-password">New password</label>
-            <input
+            <PasswordInput
               id="admin-new-password"
-              type="password"
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               minLength={12}
@@ -1321,9 +1302,8 @@ function Settings({
           </div>
           <div className="field">
             <label htmlFor="admin-confirm-password">Confirm new password</label>
-            <input
+            <PasswordInput
               id="admin-confirm-password"
-              type="password"
               value={confirmPassword}
               onChange={(event) => setConfirmPassword(event.target.value)}
               minLength={12}
@@ -1370,7 +1350,7 @@ function Settings({
             {entries.map(([key, value]) => {
               const label = key
                 .replaceAll("_", " ")
-                .replace(/\\b\\w/g, (letter) => letter.toUpperCase());
+                .replace(/\b\w/g, (letter) => letter.toUpperCase());
               const display =
                 typeof value === "object" && value !== null
                   ? Object.entries(value)
@@ -1446,8 +1426,22 @@ function ClientModal({
   client: Client | null;
   plans: any[];
   onCancel: () => void;
-  onSave: (form: FormData) => void;
+  onSave: (form: FormData) => Promise<void>;
 }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    setSaving(true);
+    setError("");
+    try {
+      await onSave(form);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Unable to save client.");
+      setSaving(false);
+    }
+  }
   return (
     <div className="modal-backdrop">
       <div className="modal" role="dialog" aria-modal="true">
@@ -1460,7 +1454,7 @@ function ClientModal({
             ×
           </button>
         </div>
-        <form action={onSave}>
+        <form onSubmit={submit}>
           <div className="field">
             <label>Business name</label>
             <input name="name" defaultValue={client?.name} required />
@@ -1477,7 +1471,7 @@ function ClientModal({
           {type === "add" && (
             <div className="field">
               <label>Temporary password</label>
-              <input name="password" type="password" minLength={12} required />
+              <PasswordInput name="password" minLength={12} required />
             </div>
           )}
           <div className="modal-fields">
@@ -1502,12 +1496,22 @@ function ClientModal({
               <option>Disabled</option>
             </select>
           </div>
+          {type === "edit" && (
+            <label className="checkbox-field">
+              <input name="renew" type="checkbox" /> Renew this plan from today
+            </label>
+          )}
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
           <div className="modal-actions">
             <button type="button" className="btn btn-light" onClick={onCancel}>
               Cancel
             </button>
-            <button type="submit" className="btn btn-primary">
-              {type === "edit" ? "Save changes" : "Create client"}
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              {saving ? "Saving…" : type === "edit" ? "Save changes" : "Create client"}
             </button>
           </div>
         </form>

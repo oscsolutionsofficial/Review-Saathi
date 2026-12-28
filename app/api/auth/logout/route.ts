@@ -1,8 +1,8 @@
-import { NextResponse } from "next/server";
+import { redirectTo } from "@/lib/redirect";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 
-export async function GET(request: Request) {
+export async function GET() {
   const supabase = await createSupabaseServerClient();
   await supabase.auth.signOut();
-  return NextResponse.redirect(new URL("/login", request.url));
+  return redirectTo("/login");
 }

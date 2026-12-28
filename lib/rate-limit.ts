@@ -5,8 +5,10 @@ const buckets = new Map<string, { count: number; resetAt: number }>();
 const redisUrl = process.env.UPSTASH_REDIS_REST_URL?.replace(/\/$/, "");
 const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
 
-export function allowRequest(key: string, limit: number, windowMs: number) {
+function allowRequest(key: string, limit: number, windowMs: number) {
   const now = Date.now();
+  // Forget finished windows, so many visitors cannot fill the memory.
+  if (buckets.size > 5000) for (const [name, bucket] of buckets) if (bucket.resetAt <= now) buckets.delete(name);
   const current = buckets.get(key);
   if (!current || current.resetAt <= now) { buckets.set(key, { count: 1, resetAt: now + windowMs }); return true; }
   if (current.count >= limit) return false;
@@ -15,7 +17,7 @@ export function allowRequest(key: string, limit: number, windowMs: number) {
 }
 
 /** Check a bucket without consuming an attempt. */
-export function isRequestAllowed(key: string, limit: number) {
+function isRequestAllowed(key: string, limit: number) {
   const current = buckets.get(key);
   return !current || current.resetAt <= Date.now() || current.count < limit;
 }

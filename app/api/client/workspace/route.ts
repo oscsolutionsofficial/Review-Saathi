@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { getTenantPlanAccess, hasPlanFeature } from "@/lib/plan-access";
+import { getClientSession } from "@/lib/supabase/client-session";
+import { hasPlanFeature } from "@/lib/plan-access";
+
+const UUID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 export async function GET(request: Request) {
   try {
@@ -18,38 +20,10 @@ async function handleWorkspaceRequest(request: Request) {
   const searchParams = new URL(request.url).searchParams;
   const tab = searchParams.get("tab") || "dashboard";
   const requestedLocationId = searchParams.get("location") || "";
-  const supabase = await createSupabaseServerClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user)
-    return NextResponse.json(
-      { error: "Authentication required." },
-      { status: 401 },
-    );
-  const { data: member } = await supabase
-    .from("users")
-    .select("tenant_id,role")
-    .eq("id", user.id)
-    .maybeSingle();
-  if (member?.role !== "client" || !member.tenant_id)
-    return NextResponse.json(
-      { error: "Client account required." },
-      { status: 403 },
-    );
-  const tenantId = member.tenant_id;
-  const { data: tenant } = await supabase
-    .from("tenants")
-    .select("name,status,slug")
-    .eq("id", tenantId)
-    .maybeSingle();
-  if (!tenant)
-    return NextResponse.json(
-      { error: "Business account not found." },
-      { status: 404 },
-    );
-  const access = await getTenantPlanAccess(supabase, tenantId);
-  const { data: selectedLocation } = requestedLocationId
+  const session = await getClientSession();
+  if (session.error) return session.error;
+  const { supabase, tenantId, tenant, subscription, access } = session;
+  const { data: selectedLocation } = UUID_PATTERN.test(requestedLocationId)
     ? await supabase
         .from("locations")
         .select("id,name,business_type,city")
@@ -69,9 +43,9 @@ async function handleWorkspaceRequest(request: Request) {
       });
     const [
       { data: profile },
-      { data: subscription },
       { data: stats },
       { data: recent },
+      { count: usedScans },
     ] = await Promise.all([
       locationId
         ? Promise.resolve({ data: selectedLocation })
@@ -80,14 +54,6 @@ async function handleWorkspaceRequest(request: Request) {
             .select("business_type,city")
             .eq("tenant_id", tenantId)
             .maybeSingle(),
-      supabase
-        .from("subscriptions")
-        .select(
-          "start_date,end_date,status,plans(name,price,duration_days,max_scans_per_month)",
-        )
-        .eq("tenant_id", tenantId)
-        .eq("status", "active")
-        .maybeSingle(),
       locationId
         ? Promise.resolve({ data: null })
         : supabase.rpc("get_tenant_dashboard_stats"),
@@ -98,6 +64,15 @@ async function handleWorkspaceRequest(request: Request) {
           .eq("tenant_id", tenantId)
           .order("created_at", { ascending: false })
           .limit(5);
+        if (locationId) query = query.eq("location_id", locationId);
+        return query;
+      })(),
+      (() => {
+        let query = supabase
+          .from("scans")
+          .select("id", { count: "exact", head: true })
+          .eq("tenant_id", tenantId)
+          .gte("created_at", subscription?.start_date || "1900-01-01");
         if (locationId) query = query.eq("location_id", locationId);
         return query;
       })(),
@@ -155,13 +130,6 @@ async function handleWorkspaceRequest(request: Request) {
     const plan = Array.isArray(subscription?.plans)
       ? subscription?.plans[0]
       : subscription?.plans;
-    let usageQuery = supabase
-      .from("scans")
-      .select("id", { count: "exact", head: true })
-      .eq("tenant_id", tenantId)
-      .gte("created_at", subscription?.start_date || "1900-01-01");
-    if (locationId) usageQuery = usageQuery.eq("location_id", locationId);
-    const { count: usedScans } = await usageQuery;
     const limit = Number(plan?.max_scans_per_month || 0);
     const expired = Boolean(
       subscription?.end_date && subscription.end_date < today,
@@ -229,6 +197,25 @@ async function handleWorkspaceRequest(request: Request) {
       .order("created_at", { ascending: false })
       .range(from, to);
     if (locationId) feedbackQuery = feedbackQuery.eq("location_id", locationId);
+    // Totals do not change while scrolling, so only the first page counts them.
+    if (page > 1) {
+      const [scanPage, feedbackPage] = await Promise.all([
+        scansQuery,
+        hasPlanFeature(access, "private_feedback")
+          ? feedbackQuery
+          : Promise.resolve({ data: [] }),
+      ]);
+      const olderScans = scanPage.data ?? [];
+      const olderFeedback = feedbackPage.data ?? [];
+      return NextResponse.json({
+        scans: olderScans,
+        feedback: olderFeedback,
+        page,
+        pageSize,
+        hasMoreScans: olderScans.length === pageSize,
+        hasMoreFeedback: olderFeedback.length === pageSize,
+      });
+    }
     const ratingCountQueries = [1, 2, 3, 4, 5].map((rating) => {
       let query = supabase
         .from("scans")
@@ -308,7 +295,8 @@ async function handleWorkspaceRequest(request: Request) {
     return response;
   }
   if (tab === "renew") {
-    const [{ data: plans }, { data: current }, { data: pending }] =
+    const current = subscription;
+    const [{ data: plans }, { data: pending }, { count: usedScans }] =
       await Promise.all([
         supabase
           .from("plans")
@@ -316,29 +304,21 @@ async function handleWorkspaceRequest(request: Request) {
           .eq("is_active", true)
           .order("price"),
         supabase
-          .from("subscriptions")
-          .select(
-            "start_date,end_date,status,plans(id,name,price,duration_days,max_scans_per_month)",
-          )
-          .eq("tenant_id", tenantId)
-          .eq("status", "active")
-          .maybeSingle(),
-        supabase
           .from("renewal_requests")
           .select("status,created_at,requested_plan_id")
           .eq("tenant_id", tenantId)
           .eq("status", "pending")
           .order("created_at", { ascending: false })
           .limit(1),
+        supabase
+          .from("scans")
+          .select("id", { count: "exact", head: true })
+          .eq("tenant_id", tenantId)
+          .gte("created_at", current?.start_date || "1900-01-01"),
       ]);
     const currentPlan = Array.isArray(current?.plans)
       ? current?.plans[0]
       : current?.plans;
-    const { count: usedScans } = await supabase
-      .from("scans")
-      .select("id", { count: "exact", head: true })
-      .eq("tenant_id", tenantId)
-      .gte("created_at", current?.start_date || "1900-01-01");
     const limit = Number(currentPlan?.max_scans_per_month || 0);
     const expired = Boolean(current?.end_date && current.end_date < today);
     return NextResponse.json({
@@ -362,8 +342,8 @@ async function handleWorkspaceRequest(request: Request) {
     return NextResponse.json({
       tenant,
       account: {
-        email: user.email || "",
-        role: member.role,
+        email: session.email,
+        role: session.role,
         status: tenant.status,
       },
     });

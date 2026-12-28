@@ -1,0 +1,18 @@
+/* Homepage section that leads visitors to the guides. */
+.section { padding: 82px 0; background: #fffdf7; scroll-margin-top: 90px; }
+.section h2 { max-width: 720px; margin: 14px 0 12px; color: #10263a; font: 800 clamp(32px, 4vw, 52px)/1.06 "Roboto", Arial, sans-serif; letter-spacing: -.045em; }
+.section h2 em { color: var(--teal); font-style: normal; }
+.lead { max-width: 620px; margin: 0; color: #5f717c; font-size: 18px; line-height: 1.55; }
+.grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 18px; margin-top: 34px; }
+.card { grid-column: span 2; display: flex; flex-direction: column; padding: 26px; border: 1px solid #d7ebe4; border-radius: 16px; background: #fff; color: #5f717c; text-decoration: none; transition: border-color .15s, box-shadow .15s; }
+.card:nth-child(-n + 2) { grid-column: span 3; background: #edf8f1; }
+.card:hover { border-color: var(--teal); box-shadow: 0 12px 28px rgba(11, 41, 66, .09); }
+.card:focus-visible { outline: 3px solid var(--teal); outline-offset: 2px; }
+.card h3 { margin: 0 0 8px; color: #10263a; font-size: 21px; line-height: 1.25; }
+.card p { margin: 0 0 20px; font-size: 16px; line-height: 1.55; }
+.more { margin-top: auto; color: var(--teal); font-size: 15px; font-weight: 700; }
+@media (max-width: 900px) {
+  .section { padding: 58px 0; }
+  .grid { grid-template-columns: 1fr; gap: 14px; }
+  .card, .card:nth-child(-n + 2) { grid-column: auto; padding: 22px; }
+}

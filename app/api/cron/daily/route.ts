@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createSupabaseAdmin } from "@/lib/supabase/admin";
 
 export async function GET(request: Request) {
-  if (request.headers.get("authorization") !== `Bearer ${process.env.CRON_SECRET}`) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!process.env.CRON_SECRET || request.headers.get("authorization") !== `Bearer ${process.env.CRON_SECRET}`) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const admin = createSupabaseAdmin(); const today = new Date();
   const { data: expiring } = await admin.from("subscriptions").select("id,tenant_id,end_date").eq("status", "active").lte("end_date", new Date(today.getTime() + 7 * 86400000).toISOString().slice(0, 10));
   const { data: expired } = await admin.from("subscriptions").update({ status: "expired" }).eq("status", "active").lt("end_date", today.toISOString().slice(0, 10)).select("tenant_id");

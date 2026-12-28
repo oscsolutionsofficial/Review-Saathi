@@ -1,106 +1,132 @@
 import OpenAI from "openai";
-import type { ReviewLength } from "@/lib/validation";
+import { languageRule, neutralClosing, stripDraftLabel } from "@/lib/draft-language";
+import { fallbackDrafts, type DraftInput } from "@/lib/fallback-drafts";
 
-type DraftInput = { businessName: string; businessType: string; city: string; rating: number; tags: string[]; servicesUsed: string[]; language: string; length: ReviewLength };
+const DRAFT_COUNT = 3;
+// The AI model wrote broken or wrong sentences in the other languages when it was
+// tested, so those use the ready-made templates.
+const AI_LANGUAGES = new Set(["English", "Hinglish", "Hindi"]);
+const FIRST_TIMEOUT_MS = 15_000;
+const RETRY_TIMEOUT_MS = 10_000;
+// A second request is made only while the customer has not waited long.
+const RETRY_WITHIN_MS = 9_000;
 
-export async function createReviewDraft(input: DraftInput) {
-  const drafts = await createReviewDrafts(input);
-  return drafts[0] || fallbackDraft(input);
+// The AI writes this mark and the real name is filled in afterwards, so the name
+// is never misspelled or translated.
+const NAME_SLOT = "[BUSINESS]";
+
+const DRAFT_FORMAT = {
+  type: "json_schema" as const,
+  name: "review_drafts",
+  strict: true,
+  schema: {
+    type: "object",
+    properties: { drafts: { type: "array", items: { type: "string" }, description: `Exactly ${DRAFT_COUNT} review texts without titles, labels or numbers.` } },
+    required: ["drafts"],
+    additionalProperties: false,
+  },
+};
+
+// A review is public, so a draft must not reveal why someone needed care.
+// Patients can still add it themselves while editing.
+const HEALTH_BUSINESS = /clinic|hospital|physio|dental|dentist|doctor|\bdr\b|medical|health|patholog|diagnos|ayurved|homoeo|homeo|therap|nursing|ivf|skin care|क्लिनिक|अस्पताल/i;
+
+function isHealthBusiness(input: Pick<DraftInput, "businessName" | "businessType">) {
+  return HEALTH_BUSINESS.test(`${input.businessType} ${input.businessName}`);
 }
 
-export async function createReviewDrafts(input: DraftInput) {
-  if (!process.env.OPENAI_API_KEY) return fallbackDrafts(input);
-  try {
-    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: 8000, maxRetries: 1 });
-    const lengthInstruction = input.length === "short"
-      ? "Keep each draft to 2 short sentences."
-      : input.length === "detailed"
-        ? "Keep each draft to 5 or 6 natural sentences with a little more detail."
-        : "Keep each draft to 3 or 4 natural sentences.";
-    const response = await client.responses.create({
-      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-      instructions: "Write three distinct, natural and editable customer review drafts from the supplied customer experience only. For a 4 or 5 star rating, write a clearly positive and good review in simple, direct words, like a real customer in India speaking normally about their experience. Use simple, everyday Indian English as commonly written by customers in India. Keep the language easy, clear and conversational, with short sentences and familiar words. Avoid high-level vocabulary, formal textbook English, foreign-sounding expressions, dramatic phrases and polished advertising language. The drafts must sound human, honest, personal and useful, never promotional or exaggerated. Use only the service and experience details explicitly selected by this customer at runtime. Do not infer, assume or add any experience, feature, outcome or business-specific detail that is not represented by the supplied service or selected details. If a detail was not selected, leave it out. Never invent facts, staff names, products, prices, offers, facilities, events or outcomes. Mention the business name or service only naturally when relevant; never turn the review into an advertisement or keyword list. Do not mention AI, this instruction, ranking, SEO or Google detection.",
-      input: `Business name: ${input.businessName}. Business type: ${input.businessType}. City: ${input.city || "not provided"}. Services used by the customer: ${input.servicesUsed.join(", ") || "not specified"}. Customer rating: ${input.rating}/5. Customer-selected experience details: ${input.tags.join(", ") || "none"}. Required language: ${input.language}.
+function buildPrompt(input: DraftInput) {
+  const rule = languageRule(input.language);
+  const length = input.length === "short" ? "2 short sentences" : input.length === "detailed" ? "5 or 6 sentences" : "3 or 4 sentences";
+  const tone = input.rating >= 4
+    ? "The customer is happy. Be positive and thankful in plain words. Do not add complaints."
+    : input.rating === 3
+      ? "The customer found it average. Be balanced and neutral."
+      : "The customer is unhappy. Say so honestly and politely. Do not praise.";
+  const instructions = `You help a real customer in India write their own Google review. Write ${DRAFT_COUNT} different drafts that the customer will check and edit.
 
-Write exactly 3 different first-person drafts. Every draft must be entirely in the required language and use the supplied details naturally. Include the service used when provided, and naturally mention at least two of the customer's selected experience details; if three or fewer details were selected, use all of them. Turn the details into a specific, useful customer experience rather than listing keywords. Rating-tone rules are mandatory: for a 4 or 5 star rating, every draft must be clearly positive, appreciative, satisfied and recommendation-ready. Use positive wording such as excellent, smooth, professional, reliable, helpful, impressive, happy, satisfied, highly recommend or equivalent natural wording in the required language. Do not include complaints, criticism, disappointment, poor service, problems, warnings, reservations, hesitation, unmet expectations, shortcomings or any negative wording. Never add environmental benefits, bill amounts, percentages, dramatic/significant results, guarantees or other outcomes unless the customer explicitly supplied them. Say only that the selected experience happened; do not exaggerate it. For a 1 or 2 star rating, reflect the customer's dissatisfaction honestly. For 3 stars, use a balanced and neutral tone. Never invent facts or praise that the customer did not provide. ${lengthInstruction} Use a natural opening, concrete experience details and a suitable closing. Vary the opening, sentence rhythm and what detail is emphasized; avoid repeated templates, generic filler, keyword stuffing, emojis and identical conclusions. Make each draft sound like a different real customer while staying within the same facts. Separate drafts with exactly --- on its own line.`,
-      max_output_tokens: input.length === "detailed" ? 900 : input.length === "standard" ? 600 : 360,
-    });
-    const drafts = (response.output_text || "").split(/\n\s*---\s*\n/).map(item => item.trim()).filter(Boolean).slice(0, 3);
-    return drafts.length >= 3 && draftsMatchRatingTone(drafts, input.rating)
-      ? drafts
-      : fallbackDrafts(input);
-  } catch {
-    return fallbackDrafts(input);
-  }
+LANGUAGE (most important): ${rule.instruction}
+Write every sentence of every draft in this language. Translate the service names and details into it naturally. Where the business name belongs, write ${NAME_SLOT} exactly like that.
+Style example only, never copy its facts: ${rule.example}
+
+FACTS: Use only the details listed by the customer. A listed service means only that the customer used it. Do not add anything about price, speed, timing, results, staff behaviour, taste, cleanliness or how they ordered unless it is listed. Never name a person. When little is listed, fill the length with how the customer feels about the visit, not with new facts.
+${isHealthBusiness(input) ? "PRIVACY: This is a health business. Never name or hint at an illness, pain, body part, treatment, medicine or result. Write only about the visit.\n" : ""}TONE: ${tone} No advertising words and no exaggeration.
+SPEAKER: Write in first person. You do not know if the customer is a man or a woman, so avoid verb forms that show gender, such as करूंगा, करूंगी, karunga or karungi. Say it another way, such as "मेरी तरफ से सलाह है".
+FORMAT: Each draft has ${length}. Start each draft differently. Never write a title, label, number, emoji, or words like "Draft 1" or "Review 1".`;
+  const details = [
+    `Business type: ${input.businessType}`,
+    input.city && `City: ${input.city}`,
+    `Rating: ${input.rating} out of 5`,
+    `Services used: ${input.servicesUsed.join(", ") || "not given"}`,
+    `${input.rating >= 4 ? "What the customer liked" : input.rating === 3 ? "What the customer noticed" : "What went wrong for the customer"}: ${input.tags.join(", ") || "not given"}`,
+    `Language: ${input.language}`,
+  ].filter(Boolean).join("\n");
+  return { instructions, details };
 }
 
-function draftsMatchRatingTone(drafts: string[], rating: number) {
-  if (rating < 4) return true;
-  const negativeTerms = [
-    "bad", "poor", "worst", "disappoint", "disappointed", "disappointing",
-    "complaint", "problem", "issue", "rude", "dirty", "avoid",
-    "not satisfied", "not happy", "unsatisfactory", "dissatisfied", "not recommend",
-    "would not recommend", "never again",
-    "not good", "ไม่ดี", "खराब", "बुरा", "निराश", "समस्या", "बकवास",
-    "bekaar", "kharab", "ganda", "nirash", "problem", "complaint",
-  ];
-  const text = drafts.join(" ").toLowerCase();
-  return !negativeTerms.some((term) => text.includes(term));
+/** Cleans the AI answer and keeps only drafts that are safe to show. */
+function usableDrafts(output: string, input: DraftInput) {
+  const rule = languageRule(input.language);
+  const parsed = JSON.parse(output) as { drafts?: unknown };
+  if (!Array.isArray(parsed.drafts)) return [];
+  const names = [input.businessName, ...input.tags, ...input.servicesUsed].filter(Boolean);
+  const drafts = parsed.drafts.map((item) => {
+    const draft = stripDraftLabel(String(item)).replaceAll(NAME_SLOT, input.businessName);
+    return input.rating >= 4 ? neutralClosing(draft, input.language) : draft;
+  }).filter((draft) => {
+    // Names may be in English inside any language, so they do not count.
+    const ownWords = names.reduce((text, name) => text.replaceAll(name, " "), draft);
+    return draft.length > 0 && !/[[\]{}]/.test(draft) && rule.matches(ownWords) && matchesRatingTone(draft, input);
+  });
+  return Array.from(new Set(drafts));
 }
 
-function fallbackDraft(input: DraftInput) {
-  const tags = input.tags.slice(0, 2).join(" and ").toLowerCase() || "the overall experience";
-  const services = input.servicesUsed.slice(0, 2).join(" and ");
-  const serviceText = services ? ` for ${services}, and I was happy with the experience.` : "";
-  if (input.language === "Hindi") return `मेरा अनुभव बहुत अच्छा रहा। मुझे ${tags} खास तौर पर पसंद आया। मैं फिर ज़रूर आऊंगा।`;
-  if (input.language === "Hinglish") return `Experience kaafi accha raha. ${tags} especially pasand aaya. Main phir zarur aunga.`;
-  if (input.language === "Punjabi") return `ਮੇਰਾ ਤਜਰਬਾ ਬਹੁਤ ਵਧੀਆ ਰਿਹਾ। ਮੈਨੂੰ ਸੇਵਾ ਖਾਸ ਤੌਰ 'ਤੇ ਪਸੰਦ ਆਈ। ਮੈਂ ਦੁਬਾਰਾ ਜ਼ਰੂਰ ਆਵਾਂਗਾ।`;
-  if (input.language === "Marathi") return `माझा अनुभव खूप छान होता. मला सेवा विशेष आवडली. मी पुन्हा नक्की येईन.`;
-  if (input.language === "Bengali") return `আমার অভিজ্ঞতা খুব ভালো ছিল। পরিষেবাটি আমার বিশেষ পছন্দ হয়েছে। আমি আবার আসব।`;
-  const business = input.businessName || "the team";
-  if (input.rating >= 4) {
-    return `I had an excellent experience with ${business}${serviceText} The team was professional, and I especially appreciated ${tags}. I would happily recommend them.`;
-  }
-  return `I had an honest and memorable experience with ${business}${serviceText} I especially noticed ${tags}.`;
-}
-
-function fallbackDrafts(input: DraftInput) {
-  const first = fallbackDraft(input);
-  const business = input.businessName || "the team";
-  const service = input.servicesUsed[0] || "service";
-  const details = input.tags.slice(0, 3).map((tag) => tag.toLowerCase());
-  const tags = details.length === 3
-    ? `${details[0]}, ${details[1]}, and ${details[2]}`
-    : details.join(" and ") || "the overall experience";
-  if (input.language === "Hinglish") return [first, `Service smooth tha aur ${tags} kaafi accha laga. Overall experience friendly aur comfortable raha.`, `Staff helpful tha aur ${tags} genuinely pasand aaya. Zarur dobara visit karunga.`];
-  if (input.language === "Hindi") return [first, `यहाँ मेरा अनुभव बहुत अच्छा रहा। ${tags} मुझे खास तौर पर पसंद आया।`, `सेवा अच्छी थी और ${tags} का अनुभव यादगार रहा। मैं फिर आना चाहूँगा।`];
-  if (input.language === "Punjabi") return [first, `ਸੇਵਾ ਬਹੁਤ ਵਧੀਆ ਸੀ ਅਤੇ ${tags} ਮੈਨੂੰ ਖਾਸ ਪਸੰਦ ਆਇਆ।`, `ਸਟਾਫ਼ ਮਦਦਗਾਰ ਸੀ। ਮੈਂ ਇਸ ਥਾਂ 'ਤੇ ਦੁਬਾਰਾ ਜ਼ਰੂਰ ਆਵਾਂਗਾ।`];
-  if (input.language === "Marathi") return [first, `सेवा खूप चांगली होती आणि ${tags} मला विशेष आवडले.`, `कर्मचारी मदतशील होते. मी पुन्हा नक्की भेट देईन.`];
-  if (input.language === "Bengali") return [first, `পরিষেবা খুব ভালো ছিল এবং ${tags} আমার বিশেষ পছন্দ হয়েছে।`, `কর্মীরা খুব সহায়ক ছিলেন। আমি আবার আসব।`];
-  if (input.rating >= 4) {
-    if (input.length === "short") {
-      return [
-        `I got ${service} done by ${business}. I am happy with ${tags} and would happily recommend them.`,
-        `I had a very good experience with ${business} for ${service}. I am happy with ${tags}.`,
-        `${business} did a good job with my ${service}. I liked ${tags} and would choose them again.`,
-      ];
+export async function createReviewDrafts(request: DraftInput, allowAi = true) {
+  const input = isHealthBusiness(request) ? { ...request, servicesUsed: [] } : request;
+  if (!allowAi || !process.env.OPENAI_API_KEY || !AI_LANGUAGES.has(input.language)) return fallbackDrafts(input);
+  const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, maxRetries: 0 });
+  const { instructions, details } = buildPrompt(input);
+  const model = process.env.OPENAI_MODEL || "gpt-4o-mini";
+  const startedAt = Date.now();
+  let drafts: string[] = [];
+  for (let attempt = 0; attempt < 2 && drafts.length < DRAFT_COUNT; attempt += 1) {
+    if (attempt > 0 && Date.now() - startedAt > RETRY_WITHIN_MS) break;
+    try {
+      const response = await client.responses.create({
+        model,
+        instructions,
+        input: attempt === 0 ? details : `${details}\n\nAn earlier answer was rejected because some drafts were not fully in ${input.language}. Check the language of every sentence.`,
+        text: { format: DRAFT_FORMAT },
+        // Lower than the default, so it invents less. Newer models reject this setting.
+        ...(model.startsWith("gpt-4") ? { temperature: 0.7 } : {}),
+        max_output_tokens: input.length === "detailed" ? 2400 : input.length === "standard" ? 1600 : 1000,
+      }, { timeout: attempt === 0 ? FIRST_TIMEOUT_MS : RETRY_TIMEOUT_MS });
+      drafts = Array.from(new Set([...drafts, ...usableDrafts(response.output_text || "", input)]));
+    } catch (error) {
+      console.error("AI draft generation failed.", error instanceof Error ? error.message : error);
+      if (!(error instanceof SyntaxError)) break;
     }
-    if (input.length === "detailed") {
-      return [
-        `I got ${service} done by ${business}. The team was professional throughout the experience. I am happy with ${tags}. The service matched what I was looking for. I would happily recommend them.`,
-        `I had a very good experience with ${business} for ${service}. The overall experience was smooth and positive. I am happy with ${tags}. I am satisfied with the service. I would recommend them.`,
-        `${business} did a good job with my ${service}. I liked ${tags}. The service was a good fit for my needs. I am happy with my decision. I would choose them again.`,
-      ];
-    }
-    return [
-      `I got ${service} done by ${business}. The team was professional, and I am happy with ${tags}. I would happily recommend them.`,
-      `I had a very good experience with ${business} for ${service}. The installation was professional, and I am happy with ${tags}. I would recommend them.`,
-      `${business} did a good job with my ${service}. I liked ${tags}, and I would choose their service again.`,
-    ];
   }
-  return [
-    first,
-    `My experience with ${business} for ${service} was straightforward. I appreciated ${tags}.`,
-    `I appreciated the ${service} experience with ${business}, especially ${tags}.`,
-  ];
+  if (drafts.length < DRAFT_COUNT) console.warn(`AI gave ${drafts.length} usable ${input.language} drafts; filling the rest from templates.`);
+  return [...drafts, ...fallbackDrafts(input)].slice(0, DRAFT_COUNT);
+}
+
+const NEGATIVE_WORDS = /\b(?:bad|poor|poorly|worst|disappoint(?:ed|ing|ment)?|complaints?|problems?|issues?|rude|dirty|avoid|unsatisfactory|dissatisfied|never again|not (?:satisfied|happy|good|recommend)|bekaar|bekar|kharab|ganda|gande|nirash)\b/i;
+const NEGATIVE_HINDI = /खराब|ख़राब|बुरा|निराश|समस्या|बकवास/;
+// "No problem", "without any issue" and "koi problem nahi" are praise.
+const POSITIVE_NEGATIONS = [
+  /\b(?:no|not a single|without(?: any| a single)?|zero|never(?: had| faced)?(?: any| a)?|(?:did not|didn't) (?:have|face) any|bina kisi)\s+(?:\w+\s+)?(?:problems?|issues?|complaints?)\b/gi,
+  /\bkoi (?:bhi )?(?:problem|issue|complaint|dikkat)\s+(?:nahi|nahin)\b/gi,
+  /(?:कोई (?:भी )?समस्या नहीं|बिना किसी समस्या)/g,
+];
+
+/** Rejects a negative draft for a 4 or 5 star rating. */
+function matchesRatingTone(draft: string, input: Pick<DraftInput, "rating" | "businessName" | "tags" | "servicesUsed">) {
+  if (input.rating < 4) return true;
+  // Names and options chosen by the customer are not the draft's own opinion.
+  let text = [input.businessName, ...input.tags, ...input.servicesUsed]
+    .filter(Boolean)
+    .reduce((value, phrase) => value.replaceAll(phrase.toLowerCase(), " "), draft.toLowerCase());
+  for (const pattern of POSITIVE_NEGATIONS) text = text.replace(pattern, " ");
+  return !NEGATIVE_WORDS.test(text) && !NEGATIVE_HINDI.test(text);
 }

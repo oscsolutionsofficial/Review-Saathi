@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { redirectTo } from "@/lib/redirect";
 import { cookies } from "next/headers";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { createSupabaseAdmin } from "@/lib/supabase/admin";
@@ -16,30 +16,30 @@ export async function POST(request: Request) {
       isRequestAllowedDistributed(ipKey, 5),
       isRequestAllowedDistributed(emailKey, 5),
     ]);
-    if (!ipAllowed || !emailAllowed) return NextResponse.redirect(new URL("/login?error=rate_limited", request.url), { status: 303 });
+    if (!ipAllowed || !emailAllowed) return redirectTo("/login?error=rate_limited");
     const cookieStore = await cookies();
     cookieStore.getAll().filter(cookie => cookie.name.startsWith("sb-")).forEach(cookie => cookieStore.delete(cookie.name));
     const supabase = await createSupabaseServerClient();
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    const { data: signIn, error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) {
       await Promise.all([
         recordRequestDistributed(ipKey, 15 * 60_000),
         recordRequestDistributed(emailKey, 15 * 60_000),
       ]);
-      return NextResponse.redirect(new URL("/login?error=invalid", request.url));
+      return redirectTo("/login?error=invalid");
     }
-    const userId = (await supabase.auth.getUser()).data.user?.id;
+    const userId = signIn.user?.id;
     const admin = createSupabaseAdmin();
     const { data: member, error: memberError } = await admin.from("users").select("role,must_change_password").eq("id", userId ?? "").maybeSingle();
-    if (memberError) return NextResponse.redirect(new URL("/login?error=server", request.url));
-    if (!member) { await supabase.auth.signOut(); return NextResponse.redirect(new URL("/login?error=invalid", request.url)); }
+    if (memberError) return redirectTo("/login?error=server");
+    if (!member) { await supabase.auth.signOut(); return redirectTo("/login?error=invalid"); }
     if (process.env.SUPER_ADMIN_ONLY_LOGIN === "true" && member?.role !== "superadmin") {
       await supabase.auth.signOut();
-      return NextResponse.redirect(new URL("/login?error=admin_only", request.url));
+      return redirectTo("/login?error=admin_only");
     }
-    if (member.role === "client" && member.must_change_password) return NextResponse.redirect(new URL("/change-password", request.url), { status: 303 });
-    return NextResponse.redirect(new URL(member.role === "superadmin" ? "/admin" : "/client/dashboard", request.url), { status: 303 });
+    if (member.role === "client" && member.must_change_password) return redirectTo("/change-password");
+    return redirectTo(member.role === "superadmin" ? "/admin" : "/client/dashboard");
   } catch {
-    return NextResponse.redirect(new URL("/login?error=configuration", request.url));
+    return redirectTo("/login?error=configuration");
   }
 }
